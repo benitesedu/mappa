@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, MouseEvent, PointerEvent as ReactPointerEvent, WheelEvent } from 'react'
 import { isSupabaseConfigured, supabase, supabaseConfigError } from './lib/supabase'
-import { createMapForCurrentUser, createNode as createMapNode, deleteNode as deleteMapNode, loadMapsForCurrentUser, loadSharedMap, updateNodeOrder } from './lib/mappa-data'
+import { createMapForCurrentUser, createNode as createMapNode, deleteNode as deleteMapNode, loadMapsForCurrentUser, loadSharedMap, updateNode as updateMapNode, updateNodeOrder } from './lib/mappa-data'
 import { logAppEvent } from './lib/app-logger'
 import {
   ArrowDown, ArrowLeft, Box, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Database,
@@ -34,6 +34,8 @@ function App() {
   const [focusPath, setFocusPath] = useState<string[]>([])
   const [isPanelOpen, setPanelOpen] = useState(true)
   const [isAdding, setAdding] = useState(false)
+  const [editingNode, setEditingNode] = useState<MappaNode | null>(null)
+  const [isInspectorMenuOpen, setInspectorMenuOpen] = useState(false)
   const [isCreatingMap, setCreatingMap] = useState(false)
   const [supabaseHealth, setSupabaseHealth] = useState<SupabaseHealth>('checking')
   const [userName, setUserName] = useState<string | null>(null)
@@ -65,6 +67,7 @@ function App() {
   const selected = nodes.find((node) => node.id === selectedId)
   const parentNode = currentFocus ? nodes.find((node) => node.id === currentFocus) : undefined
   const currentFocusNode = currentFocus ? nodes.find((node) => node.id === currentFocus) : undefined
+  const inspectedNode = selected ?? parentNode
   const visibleNodes = useMemo(() => nodes.filter((node) => node.parentId === currentFocus), [nodes, currentFocus])
   const navigationNodes = visibleNodes.filter((node) => node.kind !== 'database' && node.kind !== 'api_query')
   const resourceNodes = [
@@ -154,6 +157,23 @@ function App() {
     frame = window.requestAnimationFrame(() => { secondFrame = window.requestAnimationFrame(measureChildren) })
     return () => { window.cancelAnimationFrame(frame); window.cancelAnimationFrame(secondFrame) }
   }, [nodes, currentFocus, navigationNodes.length])
+
+  useLayoutEffect(() => {
+    if (!selectedId) return
+    const frame = window.requestAnimationFrame(() => {
+      const target = navigationRefs.current[selectedId] ?? resourceRefs.current[selectedId]
+      const canvas = stageRef.current?.closest('.canvas')
+      if (!target || !(canvas instanceof HTMLDivElement)) return
+      const canvasRect = canvas.getBoundingClientRect()
+      const targetRect = target.getBoundingClientRect()
+      canvas.scrollTo({
+        left: canvas.scrollLeft + targetRect.left + targetRect.width / 2 - (canvasRect.left + canvasRect.width / 2),
+        top: canvas.scrollTop + targetRect.top + targetRect.height / 2 - (canvasRect.top + canvasRect.height / 2),
+        behavior: 'smooth',
+      })
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [selectedId, focusPath.length])
 
   useEffect(() => {
     let isActive = true
@@ -407,6 +427,17 @@ function App() {
     setSelectedId('')
   }
 
+  function selectTreeNode(id: string) {
+    const path: string[] = []
+    let parentId = nodes.find((node) => node.id === id)?.parentId ?? null
+    while (parentId) {
+      path.unshift(parentId)
+      parentId = nodes.find((node) => node.id === parentId)?.parentId ?? null
+    }
+    setFocusPath(path)
+    setSelectedId(id)
+  }
+
   function goBack() {
     setFocusPath((path) => path.slice(0, -1))
     setSelectedId('')
@@ -485,6 +516,36 @@ function App() {
     logAppEvent({ screen: 'Mapa', button: 'Criar elemento', action: 'Criar elemento', success: true, metadata: { kind, nodeId: newNode.id, parentId: selectedId || null } })
   }
 
+  async function editNode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editingNode) return
+    const form = new FormData(event.currentTarget)
+    const name = String(form.get('name') || '').trim()
+    if (!name) return
+    const kind = String(form.get('kind')) as NodeKind
+    const description = String(form.get('description') || '').trim() || 'Novo item do mapa'
+    const meta = String(form.get('meta') || '').trim() || undefined
+    const link = String(form.get('link') || '').trim() || undefined
+    let updatedNode: MappaNode = { ...editingNode, kind, name, description, meta, link }
+
+    if (supabase) {
+      setSavingElement(true)
+      try {
+        const storedNode = await updateMapNode(editingNode.id, { kind, name, description, meta, link })
+        updatedNode = { id: storedNode.id, parentId: storedNode.parent_id, kind: storedNode.kind, name: storedNode.name, description: storedNode.description, meta: storedNode.meta ?? undefined, link: storedNode.link ?? undefined }
+      } catch (error) {
+        setElementMessage(error instanceof Error ? error.message : 'Não foi possível atualizar o elemento.')
+        setSavingElement(false)
+        return
+      }
+      setSavingElement(false)
+    }
+
+    updateNodes((current) => current.map((node) => node.id === updatedNode.id ? updatedNode : node))
+    setEditingNode(null)
+    logAppEvent({ screen: 'Mapa', button: 'Editar elemento', action: 'Editar elemento', success: true, metadata: { nodeId: updatedNode.id } })
+  }
+
   function exportMap() {
     const blob = new Blob([JSON.stringify({ version: 2, activeMapId, maps }, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
@@ -502,9 +563,8 @@ function App() {
         <aside className={`sidebar ${isPanelOpen ? '' : 'closed'}`}>
           <div className="side-heading"><div><span className="eyebrow">VISÃO GERAL</span><h1>{map?.name ?? 'Mapa vazio'}</h1></div><button className="icon-button" onClick={() => setPanelOpen(false)}><ArrowLeft size={17} /></button></div>
            <p className="side-description">{map?.description || 'Descrição não informada.'}</p>
-           <div className="stat-row"><div><strong>{nodes.filter((node) => node.kind === 'app').length}</strong><span>Aplicações</span></div><div><strong>{nodes.filter((node) => node.kind === 'feature').length}</strong><span>Funcionalidades</span></div><div><strong>{nodes.filter((node) => ['api', 'api_query', 'api_persistence', 'database'].includes(node.kind)).length}</strong><span>Fontes</span></div></div>
            <div className="side-section"><div className="section-label">NAVEGAÇÃO <span>⌘ K</span></div><div className="nav-item active"><LayoutDashboard size={16} /> Mapa atual <span className="live-dot" /></div></div>
-           <div className="side-section tree-section"><div className="section-label architecture-label">ARQUITETURA <button className="tiny-add" onClick={() => { setSelectedId(''); setAdding(true) }}><Plus size={14} /></button></div>{nodes.filter((node) => !node.parentId).map((node) => <TreeItem key={node.id} node={node} nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} />)}</div>
+            <div className="side-section tree-section"><div className="section-label architecture-label">ARQUITETURA <button className="tiny-add" onClick={() => { setSelectedId(''); setAdding(true) }}><Plus size={14} /></button></div>{nodes.filter((node) => !node.parentId).map((node) => <TreeItem key={node.id} node={node} nodes={nodes} selectedId={selectedId} onSelect={selectTreeNode} />)}</div>
         </aside>
         {!isPanelOpen && <button className="reopen-panel" onClick={() => setPanelOpen(true)}><ArrowDown size={16} /></button>}
         <div className="canvas-area" onWheel={handleWheel}>
@@ -523,10 +583,11 @@ function App() {
            {contextMenu && <div className="context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onClick={(event) => event.stopPropagation()}><button type="button" onClick={addElementFromCanvas}><Plus size={15} /> Adicionar elemento</button></div>}
            <footer className="canvas-footer"><SupabaseStatus status={supabaseHealth} /><span>{shareMessage || <>Atualizado agora · <strong>v1.0</strong></>}</span></footer>
         </div>
-          <aside className="inspector"><div className="inspector-head"><span className="eyebrow">{selected ? 'DETALHES DO ITEM' : parentNode ? 'ITEM PAI' : 'DETALHES DO ITEM'}</span><button className="icon-button"><MoreHorizontal size={17} /></button></div>{selected ? <InspectorContent node={selected} parentNode={selected.parentId ? nodes.find((node) => node.id === selected.parentId) : undefined} childCount={childrenOf(selected.id).length} canOpen={navigationChildrenOf(selected.id).length > 0} onAdd={() => setAdding(true)} onOpen={() => focusInto(selected.id)} onDelete={() => deleteNode(selected.id)} /> : parentNode ? <InspectorContent node={parentNode} childCount={childrenOf(parentNode.id).length} canOpen={navigationChildrenOf(parentNode.id).length > 0} onAdd={() => setAdding(true)} onOpen={() => focusInto(parentNode.id)} onDelete={() => deleteNode(parentNode.id)} /> : <p>Selecione um item no mapa.</p>}</aside>
+           <aside className="inspector"><div className="inspector-head"><span className="eyebrow">{selected ? 'DETALHES DO ITEM' : parentNode ? 'ITEM PAI' : 'DETALHES DO ITEM'}</span>{inspectedNode && <div className="inspector-menu-wrap"><button className="icon-button" onClick={() => setInspectorMenuOpen((open) => !open)}><MoreHorizontal size={17} /></button>{isInspectorMenuOpen && <div className="inspector-menu"><button onClick={() => { setEditingNode(inspectedNode); setInspectorMenuOpen(false); setElementMessage('') }}>Editar item</button></div>}</div>}</div>{selected ? <InspectorContent node={selected} parentNode={selected.parentId ? nodes.find((node) => node.id === selected.parentId) : undefined} childCount={childrenOf(selected.id).length} canOpen={navigationChildrenOf(selected.id).length > 0} onAdd={() => setAdding(true)} onOpen={() => focusInto(selected.id)} onDelete={() => deleteNode(selected.id)} /> : parentNode ? <InspectorContent node={parentNode} childCount={childrenOf(parentNode.id).length} canOpen={navigationChildrenOf(parentNode.id).length > 0} onAdd={() => setAdding(true)} onOpen={() => focusInto(parentNode.id)} onDelete={() => deleteNode(parentNode.id)} /> : <p>Selecione um item no mapa.</p>}</aside>
       </section>}
       {isCreatingMap && <div className="modal-backdrop" onMouseDown={() => setCreatingMap(false)}><form className="modal map-create-modal" onSubmit={createMap} onMouseDown={(event) => event.stopPropagation()}><div className="modal-header"><div><span className="eyebrow">NOVO MAPA</span><h2>Criar mapa</h2></div><button type="button" className="icon-button" onClick={() => setCreatingMap(false)}><X size={18} /></button></div><p className="modal-intro">Informe os dados principais para identificar o mapa e seu objetivo.</p><label>Nome do mapa<input name="name" autoFocus required maxLength={120} placeholder="Ex.: Arquitetura do atendimento" /></label><label>Descrição<textarea name="description" required maxLength={500} rows={4} placeholder="Descreva o escopo e a finalidade deste mapa" /></label><div className="field-hint">Use uma descrição objetiva. Ela será exibida na lista de mapas.</div>{mapMessage && <p className="auth-message">{mapMessage}</p>}<div className="modal-actions"><button type="button" className="ghost-button" onClick={() => setCreatingMap(false)}>Cancelar</button><button className="primary-button" type="submit"><Plus size={16} /> Criar mapa</button></div></form></div>}
        {isAdding && <div className="modal-backdrop" onMouseDown={() => !isSavingElement && setAdding(false)}><form className="modal" onSubmit={addNode} onMouseDown={(event) => event.stopPropagation()}><div className="modal-header"><div><span className="eyebrow">NOVO ITEM</span><h2>Adicionar ao mapa</h2></div><button type="button" className="icon-button" disabled={isSavingElement} onClick={() => setAdding(false)}><X size={18} /></button></div><label>Tipo<select name="kind" defaultValue={selected ? (selected.kind === 'app' || selected.kind === 'menu' ? 'feature' : 'api_persistence') : 'app'} disabled={isSavingElement}><option value="app">Aplicação</option><option value="menu">Menu</option><option value="feature">Funcionalidade</option><option value="api_query">API Consulta</option><option value="api_persistence">API Persistência</option><option value="api">API</option><option value="database">Banco de dados</option></select></label><label>Nome<input name="name" autoFocus placeholder="Ex.: Catálogo de produtos" disabled={isSavingElement} /></label><label>Descrição<input name="description" placeholder="Descreva a finalidade deste item" disabled={isSavingElement} /></label><label>Contexto<input name="meta" placeholder="Ex.: REST · :8080" disabled={isSavingElement} /></label><label>Link da aplicação <span className="optional">opcional</span><input name="link" type="url" placeholder="https://sua-aplicacao.com.br" disabled={isSavingElement} /></label>{elementMessage && <p className="auth-message">{elementMessage}</p>}<div className="modal-actions"><button type="button" className="ghost-button" disabled={isSavingElement} onClick={() => setAdding(false)}>Cancelar</button><button className="primary-button" type="submit" disabled={isSavingElement}>{isSavingElement ? 'Salvando...' : <><Plus size={16} /> Criar item</>}</button></div></form></div>}
+       {editingNode && <div className="modal-backdrop" onMouseDown={() => !isSavingElement && setEditingNode(null)}><form className="modal" onSubmit={editNode} onMouseDown={(event) => event.stopPropagation()}><div className="modal-header"><div><span className="eyebrow">EDITAR ITEM</span><h2>Editar item</h2></div><button type="button" className="icon-button" disabled={isSavingElement} onClick={() => setEditingNode(null)}><X size={18} /></button></div><label>Tipo<select name="kind" defaultValue={editingNode.kind} disabled={isSavingElement}><option value="app">Aplicação</option><option value="menu">Menu</option><option value="feature">Funcionalidade</option><option value="api_query">API Consulta</option><option value="api_persistence">API Persistência</option><option value="api">API</option><option value="database">Banco de dados</option></select></label><label>Nome<input name="name" autoFocus defaultValue={editingNode.name} disabled={isSavingElement} /></label><label>Descrição<input name="description" defaultValue={editingNode.description} disabled={isSavingElement} /></label><label>Contexto<input name="meta" defaultValue={editingNode.meta ?? ''} placeholder="Ex.: REST · :8080" disabled={isSavingElement} /></label><label>Link da aplicação <span className="optional">opcional</span><input name="link" type="url" defaultValue={editingNode.link ?? ''} placeholder="https://sua-aplicacao.com.br" disabled={isSavingElement} /></label>{elementMessage && <p className="auth-message">{elementMessage}</p>}<div className="modal-actions"><button type="button" className="ghost-button" disabled={isSavingElement} onClick={() => setEditingNode(null)}>Cancelar</button><button className="primary-button" type="submit" disabled={isSavingElement}>{isSavingElement ? 'Salvando...' : 'Salvar alterações'}</button></div></form></div>}
       {authMode && <div className="modal-backdrop" onMouseDown={() => setAuthMode(null)}><form className="modal auth-modal" onSubmit={submitAuth} onMouseDown={(event) => event.stopPropagation()}>{authSuccess ? <div className="auth-success"><button type="button" className="icon-button auth-close" onClick={() => setAuthMode(null)}><X size={18} /></button><div className="success-icon"><CheckCircle2 size={28} /></div><span className="eyebrow">CADASTRO CONCLUÍDO</span><h2>Cadastro realizado</h2><p>Enviamos uma mensagem para o seu e-mail. Confirme a conta para poder acessar o Mappa.</p><button type="button" className="success-login-link" onClick={() => { setAuthSuccess(false); setAuthMessage(''); setAuthMode('login') }}>Acessar sua conta</button></div> : <><div className="modal-header"><div><span className="eyebrow">CONTA MAPPA</span><h2>{authMode === 'signup' ? 'Criar novo cadastro' : 'Acesse sua conta'}</h2></div><button type="button" className="icon-button" onClick={() => setAuthMode(null)}><X size={18} /></button></div><p className="modal-intro">{authMode === 'signup' ? 'Informe seus dados para criar uma conta.' : 'Informe seu e-mail e sua senha para continuar.'}</p>{authMode === 'signup' && <div className="form-row"><label>Nome<input name="first_name" required maxLength={80} autoFocus placeholder="Ex.: Eduardo" /></label><label>Sobrenome<input name="last_name" required maxLength={120} placeholder="Ex.: Martins" /></label></div>}<label>E-mail<input name="email" required type="email" autoFocus={authMode === 'login'} placeholder="voce@empresa.com" /></label><label>Senha<input name="password" required minLength={8} type="password" placeholder="Mínimo de 8 caracteres" /></label>{authMessage && <p className="auth-message">{authMessage}</p>}<div className="modal-actions"><button type="button" className="ghost-button" onClick={() => setAuthMode(null)}>Cancelar</button><button className="primary-button" type="submit" disabled={isAuthSubmitting}>{isAuthSubmitting ? 'Aguarde...' : authMode === 'signup' ? 'Criar cadastro' : 'Entrar'}</button></div></>}</form></div>}
     </main>
   )
@@ -538,17 +599,17 @@ function InspectorContent({ node, parentNode, childCount, canOpen, onAdd, onOpen
   return <><div className={`large-icon ${config.color}`}><Icon size={23} /></div><div className="inspector-title"><h3>{node.name}</h3><span className={`type-pill ${config.color}`}>{config.label}</span></div><p className="inspector-description">{node.description}</p><div className="detail-list">{parentNode && <div><span>Item pai</span><strong>{parentNode.name}</strong></div>}<div><span>Contexto</span><strong>{node.meta && node.meta !== 'Não informado' ? node.meta : ''}</strong></div><div><span>Itens relacionados</span><strong>{childCount} itens <Link2 size={13} /></strong></div><div><span>Identificador</span><strong className="mono">{node.id}</strong></div></div><button className="add-child" onClick={onAdd}><Plus size={16} /> Adicionar item relacionado</button>{canOpen && <button className="open-level" onClick={onOpen}>Ver itens relacionados <ChevronRight size={15} /></button>}<button className="delete-node" onClick={() => { if (window.confirm(`Excluir "${node.name}" e todos os itens relacionados?`)) onDelete() }}><Trash2 size={15} /> Excluir item</button></>
 }
 
-function TreeItem({ node, nodes, selectedId, onSelect }: { node: MappaNode; nodes: MappaNode[]; selectedId: string; onSelect: (id: string) => void }) {
+function TreeItem({ node, nodes, selectedId, onSelect, depth = 0 }: { node: MappaNode; nodes: MappaNode[]; selectedId: string; onSelect: (id: string) => void; depth?: number }) {
   const config = kindConfig[node.kind]
   const Icon = config.Icon
   const children = nodes.filter((child) => child.parentId === node.id)
-  return <div><button className={`tree-item ${selectedId === node.id ? 'selected' : ''}`} onClick={() => onSelect(node.id)}><Icon size={15} /><span>{node.name}</span>{children.length > 0 && <small>{children.length}</small>}</button>{children.length > 0 && <div className="tree-children">{children.map((child) => <TreeItem key={child.id} node={child} nodes={nodes} selectedId={selectedId} onSelect={onSelect} />)}</div>}</div>
+  return <div><button className={`tree-item ${selectedId === node.id ? 'selected' : ''}`} style={{ '--tree-depth': Math.min(depth, 3) } as CSSProperties} onClick={() => onSelect(node.id)}><Icon size={15} /><span>{node.name}</span>{children.length > 0 && <small>{children.length}</small>}</button>{children.length > 0 && <div className="tree-children">{children.map((child) => <TreeItem key={child.id} node={child} nodes={nodes} selectedId={selectedId} onSelect={onSelect} depth={depth + 1} />)}</div>}</div>
 }
 
 function MapNode({ node, hasChildren, nodeRef, selected, dragOver, index, onClick, onOpen, onHover, onLeave, onDragStart, onDragOver, onDrop, onDragEnd }: { node: MappaNode; hasChildren: boolean; nodeRef?: (element: HTMLButtonElement | null) => void; selected: boolean; dragOver: boolean; index: number; onClick: () => void; onOpen: () => void; onHover: () => void; onLeave: () => void; onDragStart: () => void; onDragOver: () => void; onDrop: () => void; onDragEnd: () => void }) {
   const config = kindConfig[node.kind]
   const Icon = config.Icon
-  return <button ref={nodeRef} className={`map-node ${selected ? 'selected' : ''} ${dragOver ? 'drag-target' : ''} ${config.color}`} draggable style={{ '--delay': `${index * 70}ms` } as CSSProperties} onClick={(event) => { event.stopPropagation(); onClick() }} onDoubleClick={onOpen} onMouseEnter={onHover} onMouseLeave={onLeave} onDragStart={onDragStart} onDragOver={(event) => { event.preventDefault(); onDragOver() }} onDrop={(event) => { event.preventDefault(); onDrop() }} onDragEnd={onDragEnd}><div className="node-icon"><Icon size={19} /></div><div className="node-copy"><strong>{node.name}</strong><span>{node.description}</span>{node.kind === 'app' && node.link ? <small className="app-link" title={node.link}><ExternalLink size={11} /> Link da aplicação</small> : node.meta && node.meta !== 'Não informado' ? <small>{node.meta}</small> : null}</div>{hasChildren && <ChevronRight className="node-arrow" size={16} />}</button>
+  return <button ref={nodeRef} className={`map-node ${selected ? 'selected' : ''} ${dragOver ? 'drag-target' : ''} ${config.color}`} draggable style={{ '--delay': `${index * 70}ms` } as CSSProperties} onClick={(event) => { event.stopPropagation(); onClick() }} onDoubleClick={onOpen} onMouseEnter={onHover} onMouseLeave={onLeave} onDragStart={onDragStart} onDragOver={(event) => { event.preventDefault(); onDragOver() }} onDrop={(event) => { event.preventDefault(); onDrop() }} onDragEnd={onDragEnd}><div className="node-icon"><Icon size={19} /></div><div className="node-copy"><strong>{node.name}</strong><span>{node.description}</span>{node.kind === 'app' && node.link ? <a className="app-link" title={node.link} href={node.link} target="_blank" rel="noopener noreferrer" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}><ExternalLink size={11} /> Acessar</a> : node.meta && node.meta !== 'Não informado' ? <small>{node.meta}</small> : null}</div>{hasChildren && <ChevronRight className="node-arrow" size={16} />}</button>
 }
 
 function FocusNode({ node, nodeRef, label }: { node: MappaNode; nodeRef?: (element: HTMLDivElement | null) => void; label: string }) { const config = kindConfig[node.kind]; const Icon = config.Icon; return <div ref={nodeRef} className={`focus-node ${config.color}`}><div className="node-icon"><Icon size={18} /></div><div><span>{label}</span><strong>{node.name}</strong></div></div> }

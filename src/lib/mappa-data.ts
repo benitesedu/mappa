@@ -184,6 +184,30 @@ export async function createNode(input: {
   return data as MappaNode
 }
 
+export async function updateNode(nodeId: string, input: {
+  kind: NodeKind
+  name: string
+  description?: string
+  meta?: string
+  link?: string
+}) {
+  const { data, error } = await requireSupabase()
+    .from('map_nodes')
+    .update({
+      kind: input.kind,
+      name: input.name,
+      description: input.description ?? 'Novo item do mapa',
+      meta: input.meta ?? null,
+      link: input.link ?? null,
+    })
+    .eq('id', nodeId)
+    .select()
+    .single()
+
+  if (error) throw error
+  return data as MappaNode
+}
+
 export async function deleteNode(nodeId: string) {
   const { error } = await requireSupabase().from('map_nodes').delete().eq('id', nodeId)
   if (error) throw error
