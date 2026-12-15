@@ -5,7 +5,7 @@ import { createMapForCurrentUser, createNode as createMapNode, deleteNode as del
 import { logAppEvent } from './lib/app-logger'
 import {
   ArrowDown, ArrowLeft, Box, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Database,
-  Download, ExternalLink, Layers3, LayoutDashboard, Link2, LogOut, Menu, MoreHorizontal, Plus, Radio,
+  Download, ExternalLink, Home, Layers3, LayoutDashboard, Link2, LogOut, Menu, MoreHorizontal, Plus, Radio,
   Trash2, X,
 } from 'lucide-react'
 
@@ -47,6 +47,7 @@ function App() {
   const [elementMessage, setElementMessage] = useState('')
   const [shareMessage, setShareMessage] = useState('')
   const [isLoadingMaps, setLoadingMaps] = useState(Boolean(supabase))
+  const [sharedMapNotFound, setSharedMapNotFound] = useState(false)
   const [isSavingElement, setSavingElement] = useState(false)
   const [draggedNodeId, setDraggedNodeId] = useState<string | null>(null)
   const [dragOverNodeId, setDragOverNodeId] = useState<string | null>(null)
@@ -73,6 +74,8 @@ function App() {
   const focusNodes = focusPath.flatMap((id) => { const node = nodes.find((item) => item.id === id); return node ? [node] : [] })
   const displayedFocusNodes = currentFocusNode?.kind === 'api_query' ? [...focusNodes].reverse() : focusNodes
   const isMapHome = !activeMapId
+  const sharedToken = window.location.pathname.match(/^\/map\/([^/]+)$/)?.[1]
+  const isSharedMap = Boolean(sharedToken)
 
   useLayoutEffect(() => {
     function updateResourceConnections() {
@@ -179,6 +182,7 @@ function App() {
 
   useEffect(() => {
     if (!supabase) {
+      if (isSharedMap) setSharedMapNotFound(true)
       setLoadingMaps(false)
       return
     }
@@ -198,8 +202,6 @@ function App() {
   useEffect(() => {
     if (!supabase) return
     let isActive = true
-    const sharedToken = window.location.pathname.match(/^\/map\/([^/]+)$/)?.[1]
-
     async function loadUserMaps() {
       setLoadingMaps(true)
       try {
@@ -214,11 +216,18 @@ function App() {
 
     if (sharedToken) {
       void loadSharedMap(sharedToken).then((sharedMap) => {
-        if (!isActive || !sharedMap) return
+        if (!isActive) return
+        if (!sharedMap) {
+          setSharedMapNotFound(true)
+          return
+        }
         setMaps([sharedMap])
         setActiveMapId(sharedMap.id)
       }).catch((error) => {
-        if (isActive) setMapMessage(error instanceof Error ? error.message : 'Não foi possível abrir o mapa compartilhado.')
+        if (isActive) {
+          setMapMessage(error instanceof Error ? error.message : 'Não foi possível abrir o mapa compartilhado.')
+          setSharedMapNotFound(true)
+        }
       }).finally(() => {
         if (isActive) setLoadingMaps(false)
       })
@@ -489,7 +498,7 @@ function App() {
         <button className="brand" title="Ver todos os mapas" onClick={() => { setActiveMapId(''); setFocusPath([]); setSelectedId('') }}><div className="brand-mark"><img src="/mappa-mark.svg" alt="" /></div><span>mappa</span><small>ARQUITETURA DE APLICAÇÕES</small></button>{!isMapHome && <div className="map-selector"><span>MAPA ATIVO</span><select value={activeMapId} onChange={(event) => { setActiveMapId(event.target.value); setFocusPath([]); setSelectedId('') }}>{maps.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><button className="tiny-add" title="Criar novo mapa" onClick={openMapCreation}><Plus size={15} /></button></div>}
         <div className="top-actions">{!isMapHome && <><button className="ghost-button share-button" onClick={copyShareLink}><Link2 size={15} /> Compartilhar</button><button className="primary-button" onClick={exportMap}><Download size={16} /> Exportar mapa</button></>}<AccountArea userName={userName} open={isAccountMenuOpen} onToggle={() => setAccountMenuOpen((open) => !open)} onClose={() => setAccountMenuOpen(false)} onLogin={() => { setAuthMessage(''); setAuthSuccess(false); setAuthMode('login') }} onSignup={() => { setAuthMessage(''); setAuthSuccess(false); setAuthMode('signup') }} /></div>
       </header>
-       {isLoadingMaps ? <LoadingScreen /> : isMapHome ? <MapHome maps={maps} status={supabaseHealth} onCreate={openMapCreation} onOpen={(id) => { setActiveMapId(id); setFocusPath([]); setSelectedId('') }} /> : <section className="workspace">
+       {isLoadingMaps ? <LoadingScreen /> : sharedMapNotFound ? <SharedMapNotFound /> : isMapHome ? <MapHome maps={maps} status={supabaseHealth} onCreate={openMapCreation} onOpen={(id) => { setActiveMapId(id); setFocusPath([]); setSelectedId('') }} /> : <section className="workspace">
         <aside className={`sidebar ${isPanelOpen ? '' : 'closed'}`}>
           <div className="side-heading"><div><span className="eyebrow">VISÃO GERAL</span><h1>{map?.name ?? 'Mapa vazio'}</h1></div><button className="icon-button" onClick={() => setPanelOpen(false)}><ArrowLeft size={17} /></button></div>
            <p className="side-description">{map?.description || 'Descrição não informada.'}</p>
@@ -565,6 +574,10 @@ function AccountArea({ userName, open, onToggle, onClose, onLogin, onSignup }: {
 
 function LoadingScreen() {
   return <main className="loading-screen" aria-live="polite"><div className="loading-card"><div className="loading-mark"><img src="/mappa-mark.svg" alt="" /></div><span className="eyebrow">MAPPA</span><h1>Carregando seus mapas</h1><p>Aguarde enquanto consultamos sua arquitetura.</p><span className="loading-spinner" /></div></main>
+}
+
+function SharedMapNotFound() {
+  return <main className="not-found-screen"><div className="not-found-card"><div className="not-found-mark"><img src="/mappa-mark.svg" alt="" /></div><span className="eyebrow">LINK COMPARTILHADO</span><h1>Mapa não encontrado</h1><p>Este mapa não existe mais ou o link compartilhado está incorreto.</p><a className="primary-button" href="/"><Home size={16} /> Ir para o Mappa</a></div></main>
 }
 
 function MapHome({ maps, status, onCreate, onOpen }: { maps: MappaMap[]; status: SupabaseHealth; onCreate: () => void; onOpen: (id: string) => void }) {
